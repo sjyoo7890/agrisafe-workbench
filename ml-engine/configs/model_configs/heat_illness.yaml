@@ -1,0 +1,354 @@
+# ═══════════════════════════════════════════════════════════
+# 온열질환 예측 (Heat Illness Prediction)
+# ═══════════════════════════════════════════════════════════
+# 고온 환경 농업 현장에서 근로자의 열중증 발생 위험을 예측
+#   - 1차 모델: LightGBM (빠른 추론, 해석 용이)
+#   - 2차 모델: Transformer (시계열 추세 반영)
+#   - 출력: 발생 확률 (0~1) + 위험등급 (관심/주의/경고/위험)
+#   - WBGT 산출 로직 내장
+#   - 요인분석: SHAP + PDP (Partial Dependence Plot)
+# ═══════════════════════════════════════════════════════════
+
+accident_type: heat_illness
+display_name: "온열질환 예측"
+
+# ── 입력 사양 ─────────────────────────────────────────────
+input:
+  channels: 8
+  channel_names:
+    - heart_rate         # 심박수 (bpm)
+    - body_temperature   # 체온 (°C)
+    - ambient_temperature  # 환경 온도 (°C)
+    - humidity           # 상대 습도 (%)
+    - wind_speed         # 풍속 (m/s)
+    - age                # 나이 (세) — 정적 변수
+    - bmi                # BMI (kg/m²) — 정적 변수
+    - heat_acclimation   # 열순응도 (0~1) — 0=미순응, 1=완전순응
+
+  features:
+    - name: heart_rate
+      unit: "bpm"
+      range: [40, 220]
+      description: "작업자 심박수 (착용형 센서)"
+      critical_threshold: 180  # 최대 심박수 초과 시 즉시 경고
+    - name: body_temperature
+      unit: "°C"
+      range: [35.0, 42.0]
+      description: "심부 체온 또는 고막 체온"
+      thresholds:
+        normal: [36.0, 37.5]
+        warning: [37.5, 38.5]
+        danger: [38.5, 40.0]
+        critical: [40.0, 42.0]
+    - name: ambient_temperature
+      unit: "°C"
+      range: [10, 50]
+      description: "작업장 주변 기온"
+    - name: humidity
+      unit: "%"
+      range: [10, 100]
+      description: "상대 습도"
+    - name: wind_speed
+      unit: "m/s"
+      range: [0, 20]
+      description: "풍속 (체감온도 영향)"
+    - name: age
+      unit: "세"
+      range: [15, 80]
+      description: "작업자 나이"
+      static: true
+    - name: bmi
+      unit: "kg/m²"
+      range: [15, 45]
+      description: "체질량 지수"
+      static: true
+    - name: heat_acclimation
+      unit: "score"
+      range: [0, 1]
+      description: "열순응도 (고온 작업 경험 기반)"
+      static: true
+
+# ── WBGT 산출 로직 ─────────────────────────────────────────
+wbgt:
+  description: "습구흑구온도 (Wet Bulb Globe Temperature) — ISO 7243 기준"
+  # 실외 WBGT = 0.7×Tw + 0.2×Tg + 0.1×Td
+  # Tw: 자연습구온도, Tg: 흑구온도, Td: 건구온도
+  formula:
+    outdoor: "0.7 * Tw + 0.2 * Tg + 0.1 * Td"
+    indoor: "0.7 * Tw + 0.3 * Tg"
+
+  # 간이 WBGT 추정 (센서 제한 시)
+  # Tw ≈ T × atan(0.151977 × (RH + 8.313659)^0.5) + atan(T + RH) − atan(RH − 1.676331) + 0.00391838 × RH^1.5 × atan(0.023101 × RH) − 4.686035
+  simplified_estimation:
+    enabled: true
+    method: stull_2011
+    description: "Stull(2011) 근사식 — 온도, 습도만으로 습구온도 추정"
+
+  # 위험 기준 (노동부 기준)
+  thresholds:
+    concern: 25.0     # 관심
+    caution: 28.0     # 주의
+    warning: 31.0     # 경고
+    danger: 33.0      # 위험
+
+  # 작업 강도별 보정 (ISO 7243)
+  work_intensity_adjustment:
+    light_work: 0       # 경작업 (< 200W)
+    moderate_work: -2    # 중등작업 (200-350W)
+    heavy_work: -4       # 중작업 (350-500W)
+    very_heavy_work: -6  # 극중작업 (> 500W)
+
+# ── 1차 모델: LightGBM ───────────────────────────────────
+primary_model:
+  model_type: lightgbm_predictor
+  description: "빠른 추론 + 높은 해석력을 위한 LightGBM"
+  task: classification
+
+  # 출력
+  output:
+    type: probability      # 0~1 확률 + 등급
+    num_classes: 4          # 관심(0), 주의(1), 경고(2), 위험(3)
+    class_names: ["관심", "주의", "경고", "위험"]
+
+  # LightGBM 파라미터
+  lgb_params:
+    boosting_type: gbdt
+    objective: multiclass
+    metric: multi_logloss
+    num_class: 4
+
+    # 트리 파라미터
+    num_leaves: 63
+    max_depth: 8
+    min_data_in_leaf: 20
+
+    # 학습 파라미터
+    n_estimators: 500
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+
+    # 정규화
+    lambda_l1: 1.0
+    lambda_l2: 1.0
+    min_gain_to_split: 0.01
+
+  # 입력 특성 (원본 + 파생)
+  feature_engineering:
+    enabled: true
+    derived_features:
+      # WBGT (자동 산출)
+      - name: wbgt
+        source: [ambient_temperature, humidity, wind_speed]
+        method: stull_estimation
+
+      # 열지수 (Heat Index)
+      - name: heat_index
+        source: [ambient_temperature, humidity]
+        formula: >
+          -42.379 + 2.04901523*T + 10.14333127*RH
+          - 0.22475541*T*RH - 0.00683783*T² - 0.05481717*RH²
+          + 0.00122874*T²*RH + 0.00085282*T*RH² - 0.00000199*T²*RH²
+
+      # 심박수 스트레인 지수
+      - name: hr_strain
+        source: [heart_rate, age]
+        formula: "(HR - 60) / ((220 - age) - 60)"
+        description: "심박수 여유율 대비 현재 부하"
+
+      # 체온 변화율
+      - name: body_temp_rate
+        source: [body_temperature]
+        formula: "derivative(body_temperature, window=5min)"
+
+      # 열부하 지수
+      - name: thermal_load
+        source: [ambient_temperature, humidity, wind_speed, heat_acclimation]
+        formula: "wbgt × (1 - 0.3 × heat_acclimation) / wind_correction"
+
+      # 작업 강도 × 온도 교호작용
+      - name: activity_heat_interaction
+        source: [heart_rate, ambient_temperature]
+        formula: "(hr_strain) × (ambient_temperature - 25) / 10"
+
+# ── 2차 모델: Transformer (시계열) ────────────────────────
+secondary_model:
+  model_type: transformer_classifier
+  description: "시계열 추세 반영 Transformer — 시간 경과에 따른 체온/심박 변화 패턴"
+  task: classification
+  enabled: true  # LightGBM과 앙상블로 사용
+
+  architecture:
+    input_dim: 8
+    seq_length: 60         # 60분 (1분 간격 샘플링)
+    d_model: 64
+    nhead: 4
+    num_encoder_layers: 3
+    dim_feedforward: 128
+    dropout: 0.15
+    activation: gelu
+
+    output_head:
+      num_classes: 4
+      hidden_dims: [32]
+
+  # 앙상블 설정
+  ensemble:
+    method: weighted_average
+    lgb_weight: 0.6        # LightGBM은 정적 특성에 강함
+    transformer_weight: 0.4 # Transformer는 시계열 추세에 강함
+
+# ── 학습 설정 ─────────────────────────────────────────────
+training:
+  # LightGBM
+  lgb_training:
+    n_estimators: 500
+    early_stopping_rounds: 30
+    eval_metric: multi_logloss
+    verbose: 50
+
+  # Transformer
+  transformer_training:
+    epochs: 80
+    batch_size: 64
+    learning_rate: 5.0e-4
+    weight_decay: 1.0e-4
+    optimizer:
+      type: adamw
+    scheduler:
+      type: cosine_annealing
+      T_max: 80
+      eta_min: 1.0e-6
+    early_stopping:
+      patience: 12
+      metric: val_f1_macro
+      mode: max
+
+  # 클래스 불균형 처리
+  class_weights:
+    "관심": 1.0
+    "주의": 1.5
+    "경고": 2.5
+    "위험": 4.0
+
+  validation_split: 0.2
+  test_split: 0.1
+
+# ── 데이터 전처리 ─────────────────────────────────────────
+data:
+  preprocessing:
+    normalize: true
+    method: minmax           # 0~1 정규화 (다양한 단위 통일)
+    missing_value: mean_imputation
+    outlier:
+      method: isolation_forest
+      action: clip           # 이상치 클리핑 (제거하지 않음)
+
+  # 시간 집계 (Transformer용)
+  temporal_aggregation:
+    enabled: true
+    interval: 1min
+    aggregation:
+      heart_rate: [mean, max, std]
+      body_temperature: [mean, max]
+      ambient_temperature: [mean]
+      humidity: [mean]
+      wind_speed: [mean]
+
+# ── 요인분석 (XAI) ────────────────────────────────────────
+explainability:
+  # SHAP (Feature Importance)
+  shap:
+    enabled: true
+    algorithm: tree          # TreeSHAP (LightGBM용, 정확 + 빠름)
+    background_samples: 200
+    output_format:
+      - force_plot           # 개별 예측 설명
+      - summary_plot         # 전체 특성 중요도
+      - dependence_plot      # 2변수 상호작용
+      - waterfall_plot       # 예측값 분해
+
+  # PDP (Partial Dependence Plot)
+  pdp:
+    enabled: true
+    features:
+      - ambient_temperature
+      - humidity
+      - heart_rate
+      - body_temperature
+      - wbgt
+      - heat_acclimation
+    # 2변수 PDP
+    interactions:
+      - [ambient_temperature, humidity]
+      - [heart_rate, ambient_temperature]
+      - [bmi, heat_acclimation]
+    grid_resolution: 50
+
+  # ICE (Individual Conditional Expectation)
+  ice:
+    enabled: true
+    n_samples: 100
+    features:
+      - ambient_temperature
+      - heart_rate
+
+# ── 위험 등급 ─────────────────────────────────────────────
+risk_levels:
+  "관심":
+    probability_range: [0.0, 0.25]
+    wbgt_range: [null, 25.0]
+    color: "#52C41A"
+    action: "정상 작업, 수분 섭취 권고"
+  "주의":
+    probability_range: [0.25, 0.50]
+    wbgt_range: [25.0, 28.0]
+    color: "#FAAD14"
+    action: "작업 강도 조절, 30분마다 휴식, 수분 보충 강화"
+  "경고":
+    probability_range: [0.50, 0.75]
+    wbgt_range: [28.0, 31.0]
+    color: "#FF8C00"
+    action: "15분 작업 / 15분 휴식, 음지 쉼터 이동, 관리자 모니터링"
+  "위험":
+    probability_range: [0.75, 1.0]
+    wbgt_range: [31.0, null]
+    color: "#FF4D4F"
+    action: "즉시 작업 중단, 음지 이동, 체온 냉각, 응급 의료 호출"
+
+# ── 평가 지표 ─────────────────────────────────────────────
+evaluation:
+  metrics:
+    - accuracy
+    - f1_macro
+    - f1_per_class
+    - precision
+    - recall
+    - roc_auc_ovr           # One-vs-Rest AUC
+    - confusion_matrix
+    - brier_score            # 확률 보정 (calibration)
+    - log_loss
+
+  # 클래스별 필수 기준
+  class_requirements:
+    "위험":
+      min_recall: 0.95       # 위험 등급은 95% 이상 감지 필수
+    "경고":
+      min_recall: 0.90
+    "관심":
+      min_precision: 0.85    # 과도한 경보 방지
+
+# ── 배포 ──────────────────────────────────────────────────
+deployment:
+  quantization:
+    enabled: false           # LightGBM은 양자화 불필요
+
+  streaming:
+    enabled: true
+    update_frequency_seconds: 60  # 1분 간격 재평가
+    urgent_check_seconds: 10      # 위험 등급 시 10초 간격
+
+  edge:
+    model_size_target_mb: 5
+    inference_latency_target_ms: 10
+    preferred_device: cpu    # LightGBM은 CPU에서 충분히 빠름

@@ -1,0 +1,38 @@
+# ═══════════════════════════════════════════════════════════
+#  AgriSafe 사고 유형별 라벨링 임계치 설정
+#  UI에서 조정 → 이 파일 또는 DB 오버라이드로 반영
+# ═══════════════════════════════════════════════════════════
+
+# ── 추락·넘어짐 (Fall) ──────────────────────────────────
+fall_accel_threshold_g: 3.0         # 가속도 급변 임계값 (g)
+fall_angle_change_deg: 60.0         # 자세각 전환 각도 (도)
+fall_no_motion_sec: 5.0             # 무움직임 지속 시간 (초)
+
+# ── 끼임·감김 (Entanglement) ────────────────────────────
+entangle_uwb_distance_m: 0.1       # UWB 거리 수렴 임계값 (m)
+entangle_rotation_dps: 500.0       # 비정상 회전 속도 (도/초)
+entangle_no_motion_sec: 3.0        # 움직임 정지 지속 시간 (초)
+
+# ── 온열질환 (Heat Illness) ─────────────────────────────
+heat_wbgt_threshold: 28.0          # WBGT 지수 임계값
+heat_heart_rate_bpm: 150.0         # 심박수 임계값 (bpm)
+heat_body_temp_c: 38.5             # 체온 임계값 (°C)
+
+# ── 질식 (Suffocation) ──────────────────────────────────
+suffoc_o2_min_pct: 19.5            # 산소 농도 하한 (%)
+suffoc_h2s_max_ppm: 10.0           # 황화수소 상한 (ppm)
+suffoc_nh3_max_ppm: 25.0           # 암모니아 상한 (ppm)
+
+# ── 전기 화재 (Electrical Fire) ─────────────────────────
+fire_overcurrent_ratio: 1.5        # 과전류 비율 (정격 대비)
+fire_temp_rise_c_per_sec: 2.0      # 온도 상승률 (°C/sec)
+fire_arc_noise_db: 80.0            # 아크 노이즈 임계값 (dB)
+
+# ── 차량 전복 (Rollover) ────────────────────────────────
+rollover_roll_deg: 45.0            # Roll 임계각 (도)
+rollover_pitch_deg: 45.0           # Pitch 임계각 (도)
+rollover_angular_vel_dps: 200.0    # 급격한 각속도 변화 (도/초)
+
+# ── 충돌 (Collision) ────────────────────────────────────
+collision_ttc_sec: 2.0             # TTC 임계값 (초)
+collision_distance_m: 3.0          # 안전거리 임계값 (m)

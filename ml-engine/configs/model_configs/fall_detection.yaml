@@ -1,0 +1,287 @@
+# ═══════════════════════════════════════════════════════════
+# 추락·낙상 감지 (Fall Detection)
+# ═══════════════════════════════════════════════════════════
+# 농업 현장 근로자의 추락·넘어짐 사고를 다층 구조로 감지
+#   - 판별 모델: 룰베이스 (즉시 알림, 지연 없음)
+#   - 예측 모델: Transformer + Attention (위험도 연속값 0~1)
+#   - 요인분석: SHAP (Time-series Feature Attribution)
+# ═══════════════════════════════════════════════════════════
+
+accident_type: fall
+display_name: "추락·낙상 감지"
+
+# ── 입력 사양 ─────────────────────────────────────────────
+input:
+  channels: 8
+  channel_names:
+    - accel_x          # 가속도 X축 (m/s²)
+    - accel_y          # 가속도 Y축 (m/s²)
+    - accel_z          # 가속도 Z축 (m/s²)
+    - gyro_x           # 자이로 X축 (deg/s)
+    - gyro_y           # 자이로 Y축 (deg/s)
+    - gyro_z           # 자이로 Z축 (deg/s)
+    - altitude         # 고도 (m) — 기압 센서 파생
+    - barometric_pressure  # 기압 (hPa)
+
+  sampling_rate_hz: 50
+  window_size: 128      # 2.56초 @ 50Hz
+  stride: 32            # 75% overlap → ~0.64초 간격 추론
+
+  features:
+    - name: accel_x
+      sensor: accelerometer
+      unit: "m/s²"
+      range: [-16, 16]
+    - name: accel_y
+      sensor: accelerometer
+      unit: "m/s²"
+      range: [-16, 16]
+    - name: accel_z
+      sensor: accelerometer
+      unit: "m/s²"
+      range: [-16, 16]
+    - name: gyro_x
+      sensor: gyroscope
+      unit: "deg/s"
+      range: [-2000, 2000]
+    - name: gyro_y
+      sensor: gyroscope
+      unit: "deg/s"
+      range: [-2000, 2000]
+    - name: gyro_z
+      sensor: gyroscope
+      unit: "deg/s"
+      range: [-2000, 2000]
+    - name: altitude
+      sensor: barometer
+      unit: "m"
+      range: [-100, 5000]
+      derived_from: barometric_pressure
+    - name: barometric_pressure
+      sensor: barometer
+      unit: "hPa"
+      range: [300, 1100]
+
+# ── 1단계: 룰베이스 판별 모델 ─────────────────────────────
+rule_based:
+  enabled: true
+  description: "즉시 판별용 룰베이스 — 지연 0, 높은 재현율 목표"
+
+  rules:
+    # 규칙 1: 급격한 가속도 → 충격 감지
+    - name: impact_detection
+      condition: "accel_magnitude > threshold"
+      formula: "sqrt(accel_x² + accel_y² + accel_z²)"
+      threshold: 4.0      # 4g (39.2 m/s²)
+      unit: "g"
+      description: "총 가속도 크기가 4g 초과 시 충격으로 판단"
+
+    # 규칙 2: 자세각 변화 → 넘어짐 감지
+    - name: posture_change
+      condition: "tilt_angle > threshold"
+      formula: "atan2(sqrt(accel_x² + accel_y²), accel_z) * (180/π)"
+      threshold: 60.0      # 60도
+      unit: "deg"
+      description: "Z축 기준 자세각이 60° 초과 시 넘어짐 판단"
+
+    # 규칙 3: 무움직임 지속 → 의식 상실 의심
+    - name: no_movement
+      condition: "movement_energy < threshold for duration"
+      formula: "mean(|accel_x| + |accel_y| + |accel_z| - 9.81)"
+      threshold: 0.2       # 0.2 m/s² (거의 무움직임)
+      duration_seconds: 3.0
+      description: "3초 이상 움직임 없으면 의식 상실 의심"
+
+    # 규칙 4: 급격한 고도 변화 → 추락 감지
+    - name: altitude_drop
+      condition: "altitude_change < threshold within window"
+      formula: "altitude[t] - altitude[t - window]"
+      threshold: -2.0      # 2m 이상 급강하
+      window_seconds: 1.0
+      description: "1초 내 2m 이상 고도 하강 시 추락 판단"
+
+  # 복합 규칙 (AND/OR 조합)
+  composite_rules:
+    - name: confirmed_fall
+      logic: "(impact_detection AND posture_change) OR (altitude_drop AND no_movement)"
+      severity: critical
+      action: immediate_alert
+
+    - name: suspected_fall
+      logic: "impact_detection OR (posture_change AND no_movement)"
+      severity: warning
+      action: monitor_30s
+
+# ── 2단계: 예측 모델 (Transformer + Attention) ─────────────
+prediction_model:
+  model_type: transformer_classifier
+  description: "위험도 연속값(0~1)을 예측하는 Transformer 모델"
+  task: regression  # 이진 분류가 아닌 연속 위험도 출력
+
+  # 아키텍처
+  architecture:
+    input_dim: 8
+    seq_length: 128
+    d_model: 128
+    nhead: 8
+    num_encoder_layers: 4
+    dim_feedforward: 256
+    dropout: 0.1
+    activation: gelu
+
+    # Attention 메커니즘
+    attention:
+      type: multi_head_self_attention
+      use_positional_encoding: true
+      positional_encoding_type: sinusoidal
+      attention_dropout: 0.1
+      # 마지막 레이어의 Attention Weight를 시각화에 활용
+      save_attention_weights: true
+
+    # 출력 헤드
+    output_head:
+      type: regression   # 연속값 0~1
+      hidden_dims: [64, 32]
+      activation: sigmoid  # 0~1 범위 출력
+      output_dim: 1
+
+  # 보조 분류 헤드 (멀티태스크)
+  auxiliary_heads:
+    - name: fall_type_classifier
+      type: classification
+      num_classes: 4  # normal, trip, slip, fall_from_height
+      weight: 0.3     # 보조 손실 가중치
+
+# ── 학습 설정 ─────────────────────────────────────────────
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 1.0e-3
+  weight_decay: 1.0e-4
+
+  optimizer:
+    type: adamw
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+
+  scheduler:
+    type: cosine_annealing_warm_restarts
+    T_0: 20
+    T_mult: 2
+    eta_min: 1.0e-6
+
+  early_stopping:
+    enabled: true
+    patience: 15
+    metric: val_f1_macro
+    mode: max
+
+  loss:
+    primary: mse            # 위험도 회귀
+    auxiliary: cross_entropy # 사고 유형 분류
+    auxiliary_weight: 0.3
+
+  # 클래스 불균형 대응
+  class_imbalance:
+    strategy: weighted_sampling
+    # 추락 데이터가 전체의 ~5% 가정
+    class_weights: [0.2, 0.8]
+
+  validation_split: 0.15
+  test_split: 0.15
+
+# ── 데이터 전처리 ─────────────────────────────────────────
+data:
+  preprocessing:
+    normalize: true
+    method: standardization  # z-score
+    per_channel: true        # 채널별 독립 정규화
+    missing_value: interpolation
+    outlier:
+      method: isolation_forest
+      contamination: 0.01
+
+  augmentation:
+    enabled: true
+    techniques:
+      - name: jittering
+        sigma: 0.05
+      - name: time_warping
+        sigma: 0.2
+        knot: 4
+      - name: magnitude_warping
+        sigma: 0.2
+      - name: rotation
+        max_angle: 15        # 센서 부착 각도 변화 시뮬레이션
+      - name: permutation
+        max_segments: 5
+    augmentation_factor: 3   # 추락 클래스에만 적용
+
+  # 슬라이딩 윈도우
+  windowing:
+    window_size: 128
+    stride: 32
+    padding: zero
+
+# ── 요인분석 (XAI) ────────────────────────────────────────
+explainability:
+  primary_method: shap
+  shap:
+    algorithm: deep          # DeepSHAP (Transformer용)
+    background_samples: 100
+    max_display_features: 8
+    # 시계열 SHAP: 타임스텝별 기여도 시각화
+    temporal_attribution: true
+    output_format:
+      - force_plot
+      - summary_plot
+      - temporal_heatmap     # 시간축 × 채널 히트맵
+
+  # 보조: Attention 시각화
+  attention_visualization:
+    enabled: true
+    layer_index: -1          # 마지막 레이어
+    head_aggregation: mean
+
+# ── 평가 지표 ─────────────────────────────────────────────
+evaluation:
+  metrics:
+    - mae                    # 위험도 회귀 MAE
+    - rmse
+    - f1_macro               # 임계값 기반 이진 분류
+    - precision
+    - recall
+    - roc_auc
+    - confusion_matrix
+    - sensitivity            # 추락 감지율 (최우선)
+    - specificity
+
+  # 위험도 → 이진 판정 임계값
+  decision_thresholds:
+    warning: 0.4
+    critical: 0.7
+
+  # 안전 시스템 요구사항
+  safety_requirements:
+    min_recall: 0.95         # 추락 감지율 95% 이상
+    max_false_alarm_rate: 0.05  # 오경보 5% 이하
+    max_detection_latency_ms: 500
+
+# ── 배포 ──────────────────────────────────────────────────
+deployment:
+  quantization:
+    enabled: true
+    type: int8
+    calibration_samples: 500
+
+  streaming:
+    enabled: true
+    window_size: 128
+    stride: 32
+    max_latency_ms: 100
+
+  edge:
+    model_size_target_mb: 15
+    inference_latency_target_ms: 50
+    preferred_device: gpu
+    fallback_device: cpu

@@ -1,0 +1,413 @@
+# ═══════════════════════════════════════════════════════════
+# 충돌 감지 (Collision Detection)
+# ═══════════════════════════════════════════════════════════
+# 농업 현장에서 차량·장비 간 충돌 위험을 감지
+#   - 비전: YOLOv8-seg / Mask R-CNN (객체탐지 + 세그멘테이션)
+#   - 거리: UWB 기반 실시간 거리 측정
+#   - TTC: 칼만 필터 기반 이동경로 예측 → TTC 산출
+#   - 판별: TTC < 2.0s or 거리 < 3.0m
+#   - 결합: 비전 + UWB 센서 융합
+# ═══════════════════════════════════════════════════════════
+
+accident_type: collision
+display_name: "충돌 감지"
+
+# ══════════════════════════════════════════════════════════
+# 모듈 1: 비전 모델 (객체탐지 + 세그멘테이션)
+# ══════════════════════════════════════════════════════════
+vision_model:
+  description: "YOLOv8-seg / Mask R-CNN — 객체 탐지 + 인스턴스 세그멘테이션"
+
+  # 기본 모델: YOLOv8-seg
+  primary:
+    model_type: object_detector
+    backbone: ultralytics/yolov8m-seg
+    pretrained: true
+    freeze_backbone: false
+
+    input:
+      image_size: 640
+      channels: 3            # RGB
+      fps: 30
+
+    detection:
+      num_classes: 6
+      class_names:
+        - person              # 작업자
+        - tractor             # 트랙터
+        - vehicle             # 일반 차량/농기계
+        - equipment           # 농업 장비 (콤바인 등)
+        - obstacle            # 고정 장애물
+        - animal              # 가축
+
+      confidence_threshold: 0.5
+      iou_threshold: 0.45
+      nms_type: soft_nms
+
+      # 인스턴스 세그멘테이션
+      segmentation:
+        enabled: true
+        mask_resolution: 160   # 마스크 해상도
+        mask_threshold: 0.5
+
+  # 대안 모델: Mask R-CNN
+  alternative:
+    model_type: object_detector
+    backbone: detectron2/mask_rcnn_R_50_FPN_3x
+    pretrained: true
+
+    detection:
+      num_classes: 6
+      confidence_threshold: 0.5
+      # Mask R-CNN은 기본적으로 세그멘테이션 지원
+      segmentation:
+        enabled: true
+
+  training:
+    epochs: 100
+    batch_size: 8             # 세그멘테이션은 메모리 사용량 높음
+    learning_rate: 1.0e-3
+    optimizer:
+      type: sgd
+      momentum: 0.937
+      weight_decay: 5.0e-4
+    scheduler:
+      type: cosine_annealing
+      T_max: 100
+      eta_min: 1.0e-5
+    early_stopping:
+      patience: 20
+      metric: val_mAP50
+      mode: max
+
+    loss:
+      box_loss: ciou_loss
+      cls_loss: focal_loss
+      seg_loss: bce_dice_loss
+      focal_gamma: 2.0
+
+    augmentation:
+      techniques:
+        - mosaic: {prob: 0.5}
+        - mixup: {alpha: 0.15, prob: 0.15}
+        - random_horizontal_flip
+        - random_scale: {scale: [0.5, 1.5]}
+        - color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.015}
+        - gaussian_blur: {prob: 0.3}
+      augmentation_factor: 3
+
+# ══════════════════════════════════════════════════════════
+# 모듈 2: UWB 거리 측정
+# ══════════════════════════════════════════════════════════
+uwb_ranging:
+  description: "UWB (Ultra-Wideband) 기반 실시간 장비·작업자 간 거리 측정"
+
+  hardware:
+    protocol: IEEE_802.15.4a
+    frequency_band: "3.1 - 10.6 GHz"
+    ranging_accuracy: 0.1    # ±10cm
+    max_range: 100           # 100m
+    update_rate_hz: 50       # 50Hz
+
+  # 센서 배치
+  anchor_placement:
+    description: "차량/장비에 앵커 태그, 작업자에 모바일 태그 부착"
+    anchors_per_vehicle: 2   # 전방/후방
+    tags_per_worker: 1
+
+  # 거리 데이터 처리
+  preprocessing:
+    filter: median            # 중앙값 필터 (노이즈 제거)
+    window_size: 5
+    outlier_rejection:
+      method: mad             # Median Absolute Deviation
+      threshold: 3.0
+
+  # 안전 거리 임계값
+  safety_thresholds:
+    safe_distance: 5.0       # 안전 거리 (m)
+    warning_distance: 3.0    # 경고 거리 (m)
+    critical_distance: 1.5   # 위험 거리 (m)
+    emergency_distance: 0.5  # 긴급 거리 (m)
+
+# ══════════════════════════════════════════════════════════
+# 모듈 3: TTC (Time-to-Collision) 예측
+# ══════════════════════════════════════════════════════════
+ttc_prediction:
+  description: "칼만 필터 기반 이동경로 예측 → TTC 산출"
+
+  # 칼만 필터 설정
+  kalman_filter:
+    state_dim: 6             # [x, y, vx, vy, ax, ay]
+    measurement_dim: 2       # [x, y] from UWB + vision
+    model: constant_acceleration
+
+    # 프로세스 노이즈
+    process_noise:
+      position: 0.1
+      velocity: 0.5
+      acceleration: 1.0
+
+    # 측정 노이즈
+    measurement_noise:
+      uwb: 0.1              # UWB 위치 오차 (m)
+      vision: 0.5            # 비전 기반 위치 오차 (m)
+
+    # 데이터 융합 가중치
+    sensor_fusion:
+      uwb_weight: 0.7       # UWB는 거리 정밀도 높음
+      vision_weight: 0.3    # 비전은 객체 식별에 강함
+
+  # TTC 산출
+  ttc_calculation:
+    method: constant_velocity_projection
+    description: "현재 상대 속도 기반 직선 궤적 투영"
+    formula: "TTC = distance / relative_speed (if relative_speed > 0)"
+
+    # 고급: 곡선 궤적 예측
+    advanced_prediction:
+      enabled: true
+      method: cubic_spline
+      prediction_horizon_seconds: 5.0
+      trajectory_update_hz: 20
+
+    # 불확실성 추정
+    uncertainty:
+      enabled: true
+      method: monte_carlo
+      n_samples: 100
+      output: [ttc_mean, ttc_std, ttc_95_lower]
+
+  # TTC 임계값
+  thresholds:
+    safe: 5.0               # > 5초: 안전
+    caution: 3.0             # 3~5초: 주의
+    warning: 2.0             # 2~3초: 경고
+    critical: 1.0            # < 1초: 즉시 대응
+
+# ══════════════════════════════════════════════════════════
+# 판별 규칙
+# ══════════════════════════════════════════════════════════
+decision_rules:
+  description: "TTC + 거리 기반 최종 충돌 위험 판정"
+
+  rules:
+    # 규칙 1: TTC 기반
+    - name: ttc_critical
+      condition: "ttc < 2.0"
+      severity: critical
+      action: emergency_brake
+      description: "TTC 2초 미만 → 충돌 임박, 긴급 제동"
+
+    # 규칙 2: 거리 기반
+    - name: distance_critical
+      condition: "distance < 3.0"
+      severity: critical
+      action: emergency_alert
+      description: "거리 3m 미만 → 즉시 경고"
+
+    # 규칙 3: TTC + 거리 복합
+    - name: combined_risk
+      condition: "ttc < 3.0 AND distance < 5.0"
+      severity: warning
+      action: driver_warning
+      description: "TTC 3초 미만 + 거리 5m 미만 → 경고"
+
+    # 규칙 4: 비전 + 센서 교차 검증
+    - name: vision_uwb_confirmed
+      condition: "vision.person_detected AND uwb.distance < 3.0"
+      severity: critical
+      action: emergency_stop
+      description: "영상에서 사람 감지 + UWB 거리 3m 미만 → 긴급 정지"
+
+    # 규칙 5: 교차로/사각지대 특수 규칙
+    - name: blind_spot_risk
+      condition: "vision.no_detection AND uwb.distance < 5.0 AND uwb.distance_decreasing"
+      severity: warning
+      action: caution_alert
+      description: "비전 미감지 + UWB 접근 → 사각지대 경고"
+
+# ══════════════════════════════════════════════════════════
+# 센서 융합 전략
+# ══════════════════════════════════════════════════════════
+sensor_fusion:
+  description: "비전 + UWB + TTC 결과를 융합하여 최종 판정"
+
+  fusion_method: bayesian_fusion
+  weights:
+    vision_detection: 0.30   # 객체 탐지 결과
+    vision_distance: 0.15    # 비전 기반 거리 추정
+    uwb_distance: 0.30       # UWB 실측 거리
+    ttc_prediction: 0.25     # 칼만 필터 TTC
+
+  # 상황별 가중치 동적 조정
+  dynamic_weighting:
+    enabled: true
+    conditions:
+      # 야간/악천후: 비전 신뢰도 하락
+      - name: low_visibility
+        trigger: "ambient_light < 50 lux OR rain_detected"
+        adjustment:
+          vision_detection: -0.15
+          uwb_distance: +0.15
+      # 다중 객체 밀집 환경
+      - name: crowded_scene
+        trigger: "detected_objects > 5"
+        adjustment:
+          vision_detection: -0.10
+          uwb_distance: +0.10
+
+  # 최종 위험도 임계값
+  final_thresholds:
+    safe: 0.2
+    caution: 0.4
+    warning: 0.6
+    critical: 0.8
+
+# ── 데이터 전처리 ─────────────────────────────────────────
+data:
+  vision_preprocessing:
+    normalize: true
+    method: imagenet
+    resize: letterbox
+    quality: high
+
+  uwb_preprocessing:
+    filter: median
+    window: 5
+    normalize: false
+
+  sensor_preprocessing:
+    normalize: true
+    method: standardization
+    missing_value: forward_fill
+    outlier:
+      method: mad
+      threshold: 3.0
+
+# ── 학습 설정 (센서 기반 보조 분류기) ─────────────────────
+sensor_classifier:
+  description: "UWB + TTC 시계열 → 위험도 분류 (비전 없이도 동작)"
+  model_type: cnn_1d_classifier
+
+  input:
+    channels: 5
+    channel_names:
+      - uwb_distance
+      - relative_speed
+      - ttc
+      - acceleration_x
+      - acceleration_y
+    window_size: 100         # 2초 @ 50Hz
+    sampling_rate_hz: 50
+
+  architecture:
+    cnn_layers:
+      - {filters: 32, kernel_size: 5, stride: 1}
+      - {filters: 64, kernel_size: 3, stride: 1}
+      - {filters: 128, kernel_size: 3, stride: 1}
+    pooling: {type: max_pool, kernel_size: 2}
+    batch_norm: true
+    dropout: 0.25
+    fc_layers:
+      - {dim: 64, dropout: 0.2}
+    num_classes: 3
+    class_names: ["안전", "경고", "위험"]
+
+  training:
+    epochs: 80
+    batch_size: 64
+    learning_rate: 1.0e-3
+    optimizer:
+      type: adamw
+      weight_decay: 1.0e-4
+    scheduler:
+      type: cosine_annealing
+      T_max: 80
+    early_stopping:
+      patience: 12
+      metric: val_f1_macro
+      mode: max
+    loss:
+      type: weighted_cross_entropy
+      class_weights: [0.15, 0.35, 0.50]
+
+# ── 평가 지표 ─────────────────────────────────────────────
+evaluation:
+  vision_metrics:
+    - mAP50
+    - mAP75
+    - mAP50_95
+    - precision_per_class
+    - recall_per_class
+    - mask_iou               # 세그멘테이션 정확도
+
+  sensor_metrics:
+    - accuracy
+    - f1_macro
+    - precision
+    - recall
+    - roc_auc
+
+  ttc_metrics:
+    - ttc_mae                # TTC 예측 MAE
+    - ttc_rmse
+    - early_warning_rate     # 실제 충돌 전 경고 비율
+    - false_alarm_rate
+
+  fusion_metrics:
+    - combined_f1
+    - combined_recall
+    - combined_precision
+    - detection_latency_ms
+    - end_to_end_latency_ms
+
+  safety_requirements:
+    min_recall: 0.97         # 충돌 감지율 97% 이상
+    max_false_alarm_rate: 0.03
+    max_detection_latency_ms: 200
+    min_warning_lead_time_s: 2.0  # 최소 2초 전 경고
+
+# ── 배포 ──────────────────────────────────────────────────
+deployment:
+  vision_quantization:
+    enabled: true
+    type: fp16
+
+  sensor_quantization:
+    enabled: true
+    type: int8
+
+  streaming:
+    enabled: true
+    vision_fps: 30
+    uwb_rate_hz: 50
+    ttc_update_hz: 20
+    fusion_rate_hz: 20
+
+  edge:
+    total_model_size_mb: 60
+    inference_latency_target_ms: 50
+    preferred_device: gpu
+    fallback_device: cpu    # 센서 + TTC만 CPU 가능
+
+  vehicle_integration:
+    output_interface:
+      - type: can_bus
+        protocol: SAE_J1939
+        messages:
+          - pgn: 65279       # Forward Collision Warning
+          - pgn: 65280       # Emergency Brake Request
+      - type: display
+        output: collision_warning_hud  # HUD 오버레이
+      - type: audio
+        alert_type: progressive_chime  # 거리에 따라 간격 변화
+      - type: haptic
+        description: "시트 진동 (방향 표시)"
+
+    # 자동 긴급 제동 (AEB) 연동
+    aeb_integration:
+      enabled: true
+      ttc_trigger: 1.0       # TTC 1.0초 미만 시 AEB 요청
+      requires_driver_override: true  # 운전자 해제 가능
+      max_deceleration: 6.0  # m/s² (약 0.6g)

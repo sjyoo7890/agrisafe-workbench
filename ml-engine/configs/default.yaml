@@ -1,0 +1,24 @@
+model:
+  name: "agrisafe-classifier"
+  backbone: "microsoft/resnet-50"
+  num_classes: 10
+  pretrained: true
+
+training:
+  batch_size: 32
+  epochs: 50
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  scheduler: "cosine"
+  early_stopping_patience: 5
+
+data:
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  image_size: 224
+  augmentation: true
+
+mlflow:
+  experiment_name: "agrisafe-default"
+  tracking_uri: "http://mlflow:5001"

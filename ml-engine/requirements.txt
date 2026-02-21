@@ -1,0 +1,43 @@
+# Core ML
+torch==2.4.*
+torchvision==0.19.*
+torchaudio==2.4.*
+
+# HuggingFace
+transformers==4.45.*
+datasets==3.0.*
+accelerate==0.34.*
+safetensors==0.4.*
+
+# Traditional ML
+lightgbm==4.5.*
+scikit-learn==1.5.*
+
+# XAI
+shap==0.46.*
+lime==0.2.*
+
+# Data
+pandas==2.2.*
+numpy==1.26.*
+Pillow==10.4.*
+pyarrow==17.0.*
+
+# MLflow tracking
+mlflow==2.16.*
+
+# Object storage
+boto3==1.35.*
+minio==7.2.*
+
+# Config
+pyyaml==6.0.*
+pydantic==2.9.*
+
+# Monitoring
+psutil==6.0.*
+gputil==1.4.*
+
+# Visualization
+matplotlib==3.9.*
+seaborn==0.13.*

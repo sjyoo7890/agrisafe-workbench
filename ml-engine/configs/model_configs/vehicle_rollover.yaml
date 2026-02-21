@@ -1,0 +1,351 @@
+# ═══════════════════════════════════════════════════════════
+# 차량 전복 감지 (Vehicle Rollover Detection)
+# ═══════════════════════════════════════════════════════════
+# 트랙터·농용차의 전복 위험을 감지하고 위험도를 예측
+#   - 판별 모델: 룰베이스 (Roll > 30° or Pitch > 25°)
+#   - 예측 모델: Transformer + Attention (위험도 연속값)
+#   - 요인분석: SHAP + LIME
+# ═══════════════════════════════════════════════════════════
+
+accident_type: vehicle_rollover
+display_name: "차량 전복 감지"
+
+# ── 입력 사양 ─────────────────────────────────────────────
+input:
+  channels: 8
+  channel_names:
+    - roll_angle         # 횡전각 (deg) — 차체 좌우 기울기
+    - pitch_angle        # 종전각 (deg) — 차체 앞뒤 기울기
+    - angular_vel_x      # 각속도 X축 (deg/s) — 롤 속도
+    - angular_vel_y      # 각속도 Y축 (deg/s) — 피치 속도
+    - angular_vel_z      # 각속도 Z축 (deg/s) — 요 속도
+    - vehicle_speed      # 주행 속도 (km/h)
+    - gps_slope          # GPS 기반 경사도 (deg)
+    - steering_angle     # 조향각 (deg) — 급조향 감지
+
+  sampling_rate_hz: 100    # IMU 100Hz
+  window_size: 200         # 2.0초 @ 100Hz
+  stride: 50               # 0.5초 간격
+
+  features:
+    - name: roll_angle
+      sensor: imu_inclinometer
+      unit: "deg"
+      range: [-180, 180]
+      description: "차체 횡전각 (좌우 기울기)"
+      thresholds:
+        notice: 15
+        warning: 25
+        critical: 30
+        imminent: 42       # 트랙터 전복 임계각
+    - name: pitch_angle
+      sensor: imu_inclinometer
+      unit: "deg"
+      range: [-90, 90]
+      description: "차체 종전각 (앞뒤 기울기)"
+      thresholds:
+        notice: 12
+        warning: 20
+        critical: 25
+    - name: angular_vel_x
+      sensor: gyroscope
+      unit: "deg/s"
+      range: [-500, 500]
+      description: "롤 각속도"
+      critical_threshold: 100  # 급격한 횡회전
+    - name: angular_vel_y
+      sensor: gyroscope
+      unit: "deg/s"
+      range: [-500, 500]
+      description: "피치 각속도"
+      critical_threshold: 80
+    - name: angular_vel_z
+      sensor: gyroscope
+      unit: "deg/s"
+      range: [-500, 500]
+      description: "요 각속도"
+    - name: vehicle_speed
+      sensor: gps_speedometer
+      unit: "km/h"
+      range: [0, 80]
+      description: "주행 속도 (농용차 최대 ~60km/h)"
+    - name: gps_slope
+      sensor: gps_dem
+      unit: "deg"
+      range: [-45, 45]
+      description: "GPS + DEM 기반 지형 경사도"
+    - name: steering_angle
+      sensor: steering_sensor
+      unit: "deg"
+      range: [-540, 540]
+      description: "조향 휠 각도"
+
+# ── 1단계: 룰베이스 판별 ──────────────────────────────────
+rule_based:
+  enabled: true
+  description: "즉시 판별용 룰 — 전복 임계각 기반"
+
+  rules:
+    # 규칙 1: 횡전각 초과
+    - name: roll_threshold
+      condition: "abs(roll_angle) > threshold"
+      threshold: 30.0        # 30도
+      severity: critical
+      description: "횡전각 30° 초과 → 전복 임박"
+
+    # 규칙 2: 종전각 초과
+    - name: pitch_threshold
+      condition: "abs(pitch_angle) > threshold"
+      threshold: 25.0        # 25도
+      severity: critical
+      description: "종전각 25° 초과 → 전방/후방 전복 위험"
+
+    # 규칙 3: 급격한 각속도 (동적 불안정)
+    - name: angular_velocity_spike
+      condition: "abs(angular_vel_x) > threshold OR abs(angular_vel_y) > threshold"
+      threshold_x: 100       # 롤 각속도 100 deg/s
+      threshold_y: 80        # 피치 각속도 80 deg/s
+      severity: warning
+      description: "급격한 회전 → 동적 불안정 감지"
+
+    # 규칙 4: 속도 + 경사도 복합
+    - name: speed_slope_risk
+      condition: "vehicle_speed > 20 AND abs(gps_slope) > 15"
+      severity: warning
+      description: "15° 이상 경사에서 20km/h 초과 → 전복 위험 증가"
+
+    # 규칙 5: 경사도 보정 전복 임계값
+    - name: slope_corrected_rollover
+      condition: "abs(roll_angle) + abs(gps_slope) × correction_factor > threshold"
+      correction_factor: 0.5
+      threshold: 35.0
+      severity: critical
+      description: "경사지에서의 보정된 전복 판단 (경사+기울기 합산)"
+
+  # 복합 판단
+  composite_rules:
+    - name: imminent_rollover
+      logic: "(roll_threshold) OR (pitch_threshold) OR (slope_corrected_rollover AND angular_velocity_spike)"
+      severity: critical
+      action: emergency_alert
+
+    - name: rollover_risk
+      logic: "(angular_velocity_spike) OR (speed_slope_risk)"
+      severity: warning
+      action: driver_warning
+
+# ── 2단계: 예측 모델 (Transformer + Attention) ─────────────
+prediction_model:
+  model_type: transformer_classifier
+  description: "위험도 연속값(0~1) 예측 — 룰베이스보다 조기 경고 가능"
+  task: regression
+
+  architecture:
+    input_dim: 8
+    seq_length: 200
+    d_model: 64
+    nhead: 4
+    num_encoder_layers: 4
+    dim_feedforward: 128
+    dropout: 0.1
+    activation: gelu
+
+    attention:
+      type: multi_head_self_attention
+      use_positional_encoding: true
+      positional_encoding_type: learnable
+      save_attention_weights: true
+
+    output_head:
+      type: regression
+      hidden_dims: [64, 32]
+      activation: sigmoid
+      output_dim: 1          # 위험도 0~1
+
+  # 파생 특성 (모델 입력에 추가)
+  feature_engineering:
+    derived_features:
+      # 롤 각속도 크기
+      - name: roll_rate_magnitude
+        formula: "abs(angular_vel_x)"
+      # 안정성 지수 (Sigmoid)
+      - name: stability_index
+        formula: "1.0 / (1.0 + exp((abs(roll_angle) - 25) / 5))"
+      # 동적 하중 이동량 (속도 × 조향)
+      - name: lateral_load_transfer
+        formula: "vehicle_speed² × sin(steering_angle × π / 180) / (wheelbase × g)"
+        description: "원심력에 의한 횡방향 하중 이동 추정"
+
+# ── 학습 설정 ─────────────────────────────────────────────
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 1.0e-3
+  weight_decay: 1.0e-4
+
+  optimizer:
+    type: adamw
+    betas: [0.9, 0.999]
+
+  scheduler:
+    type: cosine_annealing_warm_restarts
+    T_0: 20
+    T_mult: 2
+    eta_min: 1.0e-6
+
+  early_stopping:
+    enabled: true
+    patience: 15
+    metric: val_f1_macro     # 임계값 기반 이진 분류 F1
+    mode: max
+
+  loss:
+    primary: mse             # 위험도 회귀
+    huber_delta: 0.5         # Huber Loss (이상치에 강건)
+
+  class_imbalance:
+    strategy: weighted_sampling
+    class_weights: [0.25, 0.75]
+
+  validation_split: 0.15
+  test_split: 0.15
+
+# ── 데이터 전처리 ─────────────────────────────────────────
+data:
+  preprocessing:
+    normalize: true
+    method: standardization
+    per_channel: true
+    missing_value: interpolation
+    outlier:
+      method: isolation_forest
+      contamination: 0.01
+
+  augmentation:
+    enabled: true
+    techniques:
+      - name: jittering
+        sigma: 0.03
+      - name: time_warping
+        sigma: 0.15
+      - name: magnitude_warping
+        sigma: 0.15
+      - name: rotation
+        max_angle: 5         # 센서 부착 오차
+    augmentation_factor: 2
+
+  windowing:
+    window_size: 200
+    stride: 50
+    padding: zero
+
+# ── 요인분석 (XAI) ────────────────────────────────────────
+explainability:
+  # SHAP
+  shap:
+    enabled: true
+    algorithm: deep          # DeepSHAP (Transformer용)
+    background_samples: 100
+    temporal_attribution: true
+    output_format:
+      - force_plot
+      - summary_plot
+      - temporal_heatmap
+
+  # LIME (Local Interpretable Model-agnostic Explanations)
+  lime:
+    enabled: true
+    num_samples: 5000
+    num_features: 8
+    kernel_width: 0.75
+    # 시계열 LIME: 세그먼트 기반
+    temporal_segments: 10    # 시계열을 10개 구간으로 분할
+    output_format:
+      - feature_weights_plot
+      - segment_importance_plot
+
+  # Attention 시각화
+  attention_visualization:
+    enabled: true
+    layer_index: -1
+    head_aggregation: mean
+
+# ── 차량 유형별 설정 ──────────────────────────────────────
+vehicle_profiles:
+  tractor:
+    display_name: "트랙터"
+    static_rollover_angle: 42  # deg
+    wheelbase: 2.4             # m
+    track_width: 1.6           # m
+    center_of_gravity_height: 0.9  # m
+    weight_kg: 3500
+    max_speed_kmh: 40
+
+  agricultural_hauler:
+    display_name: "농용 운반차"
+    static_rollover_angle: 38
+    wheelbase: 2.0
+    track_width: 1.4
+    center_of_gravity_height: 1.1
+    weight_kg: 2000
+    max_speed_kmh: 30
+
+  atv:
+    display_name: "ATV"
+    static_rollover_angle: 35
+    wheelbase: 1.3
+    track_width: 1.2
+    center_of_gravity_height: 0.7
+    weight_kg: 400
+    max_speed_kmh: 60
+
+# ── 평가 지표 ─────────────────────────────────────────────
+evaluation:
+  metrics:
+    - mae
+    - rmse
+    - f1_macro
+    - precision
+    - recall
+    - roc_auc
+    - confusion_matrix
+    - sensitivity
+    - specificity
+
+  decision_thresholds:
+    warning: 0.35
+    critical: 0.65
+
+  safety_requirements:
+    min_recall: 0.96
+    max_false_alarm_rate: 0.04
+    max_detection_latency_ms: 200  # 200ms 이내 감지
+
+# ── 배포 ──────────────────────────────────────────────────
+deployment:
+  quantization:
+    enabled: true
+    type: int8
+
+  streaming:
+    enabled: true
+    sensor_rate_hz: 100
+    inference_frequency_hz: 20  # 50ms 간격
+
+  edge:
+    model_size_target_mb: 10
+    inference_latency_target_ms: 30
+    preferred_device: gpu
+    fallback_device: cpu
+
+  vehicle_integration:
+    output_interface:
+      - type: can_bus
+        protocol: SAE_J1939
+        alert_priority: high
+      - type: display
+        output: rollover_warning_indicator
+      - type: audio
+        alert_type: buzzer_progressive  # 위험도에 따라 간격 변화
+      - type: haptic
+        description: "시트 진동 경고"

@@ -1,0 +1,349 @@
+# ═══════════════════════════════════════════════════════════
+# 전기화재 감지 (Electrical Fire Detection)
+# ═══════════════════════════════════════════════════════════
+# 농업 시설의 전기 화재를 다중 모달리티로 감지
+#   - 비전 모델: YOLO / RT-DETR (화재·연기 탐지)
+#   - 센서 모델: 1D-CNN / Transformer (전류·온도·전압 이상패턴)
+#   - 열화상 모델: ViT 기반 온도 이상 분류
+#   - 결합: 비전 + 센서 + 열화상 앙상블
+# ═══════════════════════════════════════════════════════════
+
+accident_type: electrical_fire
+display_name: "전기화재 감지"
+
+# ══════════════════════════════════════════════════════════
+# 모듈 1: 비전 모델 (화재·연기 객체 탐지)
+# ══════════════════════════════════════════════════════════
+vision_model:
+  description: "실시간 영상에서 화염, 연기, 스파크를 객체 탐지"
+
+  # 기본 모델: RT-DETR (실시간 DETR)
+  primary:
+    model_type: object_detector
+    backbone: PekingU/rtdetr_r50vd
+    pretrained: true
+    freeze_backbone: false
+
+    input:
+      image_size: 640
+      channels: 3           # RGB
+      fps: 30
+
+    detection:
+      num_classes: 4         # fire, smoke, spark, normal
+      class_names: ["fire", "smoke", "spark", "normal"]
+      confidence_threshold: 0.45
+      iou_threshold: 0.5
+      nms_type: soft_nms
+
+  # 대안 모델: YOLOv8
+  alternative:
+    model_type: object_detector
+    backbone: ultralytics/yolov8m
+    pretrained: true
+
+    detection:
+      num_classes: 4
+      confidence_threshold: 0.5
+      iou_threshold: 0.45
+
+  training:
+    epochs: 80
+    batch_size: 16
+    learning_rate: 5.0e-4
+    optimizer:
+      type: adamw
+      weight_decay: 5.0e-4
+    scheduler:
+      type: cosine_annealing
+      T_max: 80
+      eta_min: 1.0e-6
+    early_stopping:
+      patience: 15
+      metric: val_mAP50
+      mode: max
+
+    # 손실 함수
+    loss:
+      classification: focal_loss
+      focal_alpha: 0.25
+      focal_gamma: 2.0
+      regression: giou_loss
+      matcher: hungarian
+
+    augmentation:
+      techniques:
+        - random_horizontal_flip
+        - random_rotate: {max_angle: 15}
+        - color_jitter: {brightness: 0.3, contrast: 0.3, saturation: 0.3}
+        - gaussian_blur: {kernel_range: [3, 7]}
+        - random_crop_resize: {scale: [0.6, 1.0]}
+        - mosaic: {enabled: true, prob: 0.5}
+        - mixup: {alpha: 0.2, prob: 0.3}
+      augmentation_factor: 3
+
+# ══════════════════════════════════════════════════════════
+# 모듈 2: 센서 모델 (전류·온도·전압 이상패턴)
+# ══════════════════════════════════════════════════════════
+sensor_model:
+  description: "전기 센서 데이터에서 아크, 과전류, 온도 이상 패턴 감지"
+
+  # 1D-CNN (기본)
+  primary:
+    model_type: cnn_1d_classifier
+    task: classification
+
+    input:
+      channels: 4
+      channel_names:
+        - current           # 전류 (A)
+        - temperature_rise  # 온도 상승률 (°C/min)
+        - voltage           # 전압 (V)
+        - arc_noise         # 아크 노이즈 (dB)
+      sampling_rate_hz: 1000  # 전기 신호는 고속 샘플링
+      window_size: 1000       # 1초 @ 1kHz
+
+    features:
+      - name: current
+        unit: "A"
+        range: [0, 200]
+        description: "회로 전류"
+        anomaly_threshold: 50    # 정격의 2배
+      - name: temperature_rise
+        unit: "°C/min"
+        range: [-5, 50]
+        description: "단위 시간당 온도 상승"
+        anomaly_threshold: 10    # 10°C/min 이상 → 과열
+      - name: voltage
+        unit: "V"
+        range: [0, 480]
+        description: "회로 전압"
+      - name: arc_noise
+        unit: "dB"
+        range: [30, 120]
+        description: "아크 방전 음향 신호"
+        anomaly_threshold: 80    # 80dB 이상 → 아크 의심
+
+    architecture:
+      cnn_layers:
+        - {filters: 64, kernel_size: 7, stride: 1, padding: same}
+        - {filters: 128, kernel_size: 5, stride: 1, padding: same}
+        - {filters: 256, kernel_size: 3, stride: 1, padding: same}
+        - {filters: 512, kernel_size: 3, stride: 1, padding: same}
+      pooling: {type: max_pool, kernel_size: 2, stride: 2}
+      batch_norm: true
+      activation: relu
+      dropout: 0.3
+
+      # 분류 헤드
+      fc_layers:
+        - {dim: 256, dropout: 0.3}
+        - {dim: 64, dropout: 0.2}
+      num_classes: 3          # normal, warning(arcing), fire_risk
+      class_names: ["정상", "아크경고", "화재위험"]
+
+  # Transformer (대안)
+  alternative:
+    model_type: transformer_classifier
+    architecture:
+      input_dim: 4
+      seq_length: 1000
+      d_model: 64
+      nhead: 4
+      num_encoder_layers: 3
+      dropout: 0.15
+
+  training:
+    epochs: 100
+    batch_size: 64
+    learning_rate: 1.0e-3
+    optimizer:
+      type: adamw
+      weight_decay: 1.0e-4
+    scheduler:
+      type: cosine_annealing_warm_restarts
+      T_0: 25
+      T_mult: 2
+    early_stopping:
+      patience: 15
+      metric: val_f1_macro
+      mode: max
+    loss:
+      type: weighted_cross_entropy
+      class_weights: [0.15, 0.35, 0.50]  # 화재 위험 클래스 가중치 높임
+
+    augmentation:
+      techniques:
+        - noise_injection: {sigma: 0.02}
+        - time_warping: {sigma: 0.1}
+        - magnitude_scaling: {range: [0.9, 1.1]}
+
+# ══════════════════════════════════════════════════════════
+# 모듈 3: 열화상 모델 (ViT 기반)
+# ══════════════════════════════════════════════════════════
+thermal_model:
+  description: "열화상 카메라 이미지에서 온도 이상 영역 분류"
+
+  model_type: transformer_classifier  # ViT (Vision Transformer)
+  backbone: google/vit-base-patch16-224
+  pretrained: true
+  freeze_backbone: true    # ViT backbone freeze → classifier만 학습
+
+  input:
+    image_size: 224
+    channels: 1             # 단일 채널 (온도 맵)
+    source: thermal_camera
+    temperature_range: [-20, 500]  # °C
+
+  classification:
+    num_classes: 3
+    class_names: ["정상", "과열", "화재"]
+    thresholds:
+      normal: [null, 80]    # 80°C 이하
+      overheating: [80, 200] # 80~200°C
+      fire: [200, null]      # 200°C 이상
+
+  training:
+    epochs: 50
+    batch_size: 32
+    learning_rate: 1.0e-4   # 낮은 LR (pretrained backbone)
+    optimizer:
+      type: adamw
+      weight_decay: 1.0e-3
+    scheduler:
+      type: cosine_annealing
+      T_max: 50
+    early_stopping:
+      patience: 10
+      metric: val_accuracy
+      mode: max
+
+    augmentation:
+      techniques:
+        - random_horizontal_flip
+        - random_rotation: {max_angle: 10}
+        - gaussian_noise: {sigma: 0.01}
+
+# ══════════════════════════════════════════════════════════
+# 앙상블 결합 전략
+# ══════════════════════════════════════════════════════════
+ensemble:
+  description: "비전 + 센서 + 열화상 결과를 앙상블하여 최종 판정"
+
+  fusion_method: weighted_soft_voting
+  weights:
+    vision: 0.35           # RGB 영상 화재·연기 탐지
+    sensor: 0.35           # 전기 이상 패턴
+    thermal: 0.30          # 열화상 온도 이상
+
+  # 최종 판정 임계값
+  decision_thresholds:
+    warning: 0.45          # 주의 (모니터링 강화)
+    fire_risk: 0.70        # 위험 (경보 발령)
+    critical: 0.85         # 즉시 대응 (소방 호출)
+
+  # 모듈별 독립 트리거
+  independent_triggers:
+    - condition: "vision.fire_confidence > 0.9"
+      action: immediate_alarm
+      description: "영상에서 화재 확실 → 즉시 경보"
+    - condition: "sensor.current > 100 AND sensor.temperature_rise > 20"
+      action: immediate_alarm
+      description: "과전류 + 급격한 온도 상승 → 즉시 경보"
+    - condition: "thermal.max_temperature > 300"
+      action: immediate_alarm
+      description: "열화상 300°C 초과 → 즉시 경보"
+
+# ── 데이터 전처리 ─────────────────────────────────────────
+data:
+  sensor_preprocessing:
+    normalize: true
+    method: standardization
+    missing_value: interpolation
+    outlier:
+      method: isolation_forest
+      contamination: 0.01
+
+  vision_preprocessing:
+    normalize: true
+    method: imagenet         # ImageNet 정규화
+    resize: letterbox
+    quality: high
+
+  thermal_preprocessing:
+    normalize: true
+    method: minmax           # 온도 범위 정규화
+    colormap: none           # 원시 온도 데이터 사용
+
+# ── 평가 지표 ─────────────────────────────────────────────
+evaluation:
+  sensor_metrics:
+    - accuracy
+    - f1_macro
+    - precision_per_class
+    - recall_per_class
+    - roc_auc
+    - sensitivity            # 화재 감지율
+    - specificity            # 오경보율
+
+  vision_metrics:
+    - mAP50
+    - mAP75
+    - mAP50_95
+    - precision_per_class
+    - recall_per_class
+
+  thermal_metrics:
+    - accuracy
+    - f1_macro
+    - confusion_matrix
+
+  ensemble_metrics:
+    - combined_precision
+    - combined_recall
+    - combined_f1
+    - detection_latency_ms
+
+  safety_requirements:
+    min_recall: 0.98         # 화재 감지율 98% 이상 (인명 안전)
+    max_false_alarm_rate: 0.02
+    max_detection_latency_ms: 1000  # 1초 이내 감지
+
+# ── 배포 ──────────────────────────────────────────────────
+deployment:
+  sensor_quantization:
+    enabled: true
+    type: int8
+
+  vision_quantization:
+    enabled: true
+    type: fp16              # FP16 (GPU)
+
+  thermal_quantization:
+    enabled: true
+    type: fp16
+
+  streaming:
+    enabled: true
+    sensor_rate_hz: 1000
+    vision_fps: 30
+    thermal_fps: 10
+
+  edge:
+    total_model_size_mb: 80
+    inference_latency_target_ms: 100
+    preferred_device: gpu
+    fallback_device: cpu    # 센서 모델만 CPU 가능
+
+  # 소방 시스템 연동
+  fire_system_integration:
+    alarm_output:
+      protocol: modbus_tcp
+      signal: digital_output
+    sprinkler_trigger:
+      enabled: false         # 안전상 자동 스프링클러는 수동 승인 필요
+      requires_confirmation: true
+    notification:
+      - sms
+      - push_notification
+      - fire_department_119

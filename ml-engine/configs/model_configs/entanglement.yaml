@@ -1,0 +1,263 @@
+# ═══════════════════════════════════════════════════════════
+# 끼임·감김 감지 (Entanglement Detection)
+# ═══════════════════════════════════════════════════════════
+# 농기계 근처에서 의류·신체가 끼이거나 감기는 사고를 감지
+#   - 모델: Autoencoder 이상탐지 (정상 패턴 학습 → 이상 검출)
+#   - 보조 룰: UWB 거리 + 움직임 정지 조합
+#   - 임계값: 정상 데이터 95 percentile 자동 설정
+# ═══════════════════════════════════════════════════════════
+
+accident_type: entanglement
+display_name: "끼임·감김 감지"
+
+# ── 입력 사양 ─────────────────────────────────────────────
+input:
+  channels: 8
+  channel_names:
+    - uwb_distance     # UWB 거리 (농기계와의 거리, m)
+    - accel_x          # IMU 가속도 X축 (m/s²)
+    - accel_y          # IMU 가속도 Y축 (m/s²)
+    - accel_z          # IMU 가속도 Z축 (m/s²)
+    - gyro_x           # IMU 자이로 X축 (deg/s)
+    - gyro_y           # IMU 자이로 Y축 (deg/s)
+    - gyro_z           # IMU 자이로 Z축 (deg/s)
+    - pressure         # 압력 센서 (kPa) — 팔목/장갑 내장
+
+  sampling_rate_hz: 50
+  window_size: 150      # 3.0초 @ 50Hz
+  stride: 25            # ~0.5초 간격
+
+  features:
+    - name: uwb_distance
+      sensor: ultra_wideband
+      unit: "m"
+      range: [0, 50]
+      description: "농기계 회전부와 작업자 간 실시간 거리"
+    - name: accel_x
+      sensor: imu_accelerometer
+      unit: "m/s²"
+      range: [-16, 16]
+    - name: accel_y
+      sensor: imu_accelerometer
+      unit: "m/s²"
+      range: [-16, 16]
+    - name: accel_z
+      sensor: imu_accelerometer
+      unit: "m/s²"
+      range: [-16, 16]
+    - name: gyro_x
+      sensor: imu_gyroscope
+      unit: "deg/s"
+      range: [-2000, 2000]
+    - name: gyro_y
+      sensor: imu_gyroscope
+      unit: "deg/s"
+      range: [-2000, 2000]
+    - name: gyro_z
+      sensor: imu_gyroscope
+      unit: "deg/s"
+      range: [-2000, 2000]
+    - name: pressure
+      sensor: pressure_sensor
+      unit: "kPa"
+      range: [0, 500]
+      description: "장갑/팔목 압력 (끼임 시 급격한 압력 증가)"
+
+# ── Autoencoder 이상탐지 모델 ─────────────────────────────
+model:
+  model_type: autoencoder_anomaly
+  description: "LSTM Autoencoder — 정상 패턴 학습 후 재구성 오류로 이상 감지"
+  task: anomaly_detection
+
+  architecture:
+    input_dim: 8
+    seq_length: 150
+
+    # 인코더 (정상 데이터의 압축 표현 학습)
+    encoder:
+      type: lstm
+      hidden_dim: 64
+      num_layers: 2
+      dropout: 0.2
+      bidirectional: true  # 양방향 → 출력 128차원
+
+    # 잠재 공간
+    latent_dim: 32
+    latent_activation: relu
+
+    # 디코더 (압축된 표현에서 원본 복원)
+    decoder:
+      type: lstm
+      hidden_dim: 64
+      num_layers: 2
+      dropout: 0.2
+      bidirectional: false
+
+    # 재구성 출력
+    output_dim: 8          # 입력과 동일한 차원으로 복원
+
+  # 재구성 손실
+  reconstruction_loss: mse
+
+# ── 이상 탐지 임계값 ──────────────────────────────────────
+anomaly_detection:
+  # 자동 임계값 설정
+  threshold_method: percentile
+  threshold_percentile: 95   # 정상 데이터의 95번째 백분위수
+  description: "학습 후 정상 데이터의 재구성 오류 분포에서 95%ile 자동 설정"
+
+  # 보조 임계값 (비교용)
+  alternative_thresholds:
+    sigma_3: 3.0             # 3-sigma rule
+    iqr_multiplier: 1.5      # IQR 기반
+
+  # 이상 탐지 후처리
+  postprocessing:
+    # 최소 이상 지속 시간 (일시적 노이즈 필터링)
+    min_anomaly_duration_samples: 10  # 0.2초
+    # 이동 평균 스무딩
+    smoothing_window: 5
+    # 민감도 수준
+    sensitivity: high        # low / medium / high
+
+# ── 보조 룰베이스 ─────────────────────────────────────────
+auxiliary_rules:
+  enabled: true
+  description: "Autoencoder 이상 감지와 조합하여 정밀도 향상"
+
+  rules:
+    # 룰 1: 농기계 근접 + 움직임 정지
+    - name: proximity_immobile
+      conditions:
+        - "uwb_distance < 0.1"         # 10cm 이내
+        - "movement_energy < 0.3"      # 거의 무움직임
+      duration_seconds: 1.0            # 1초 이상 지속
+      formula_movement: "sqrt(accel_x² + accel_y² + accel_z²) - 9.81"
+      severity: critical
+      description: "기계 10cm 이내 + 1초 이상 무움직임 → 끼임 확정"
+
+    # 룰 2: 급격한 회전 + 압력 상승
+    - name: rotation_pressure_spike
+      conditions:
+        - "gyro_magnitude > 300"       # 급격한 회전 (deg/s)
+        - "pressure > 200"             # 비정상 압력 (kPa)
+      formula_gyro: "sqrt(gyro_x² + gyro_y² + gyro_z²)"
+      severity: warning
+      description: "급격한 회전 움직임 + 압력 상승 → 감김 의심"
+
+    # 룰 3: UWB 거리 급변 (끌려감)
+    - name: distance_sudden_change
+      condition: "abs(uwb_distance[t] - uwb_distance[t-10]) > 1.0"
+      description: "0.2초 내 1m 이상 급격한 거리 변화 → 끌려감 의심"
+      severity: warning
+
+  # 복합 판단
+  composite:
+    - name: confirmed_entanglement
+      logic: "proximity_immobile OR (autoencoder_anomaly AND rotation_pressure_spike)"
+      action: emergency_stop_signal    # 농기계 비상 정지 신호
+
+# ── 학습 설정 ─────────────────────────────────────────────
+training:
+  epochs: 80
+  batch_size: 32
+  learning_rate: 5.0e-4
+  weight_decay: 1.0e-4
+
+  # Autoencoder는 정상 데이터만으로 학습
+  training_strategy: normal_only
+  description: "정상(normal) 데이터만 학습 → 이상 데이터는 평가에만 사용"
+
+  optimizer:
+    type: adam
+    betas: [0.9, 0.999]
+
+  scheduler:
+    type: step_lr
+    step_size: 20
+    gamma: 0.5
+
+  early_stopping:
+    enabled: true
+    patience: 10
+    metric: val_reconstruction_loss
+    mode: min
+
+  validation_split: 0.2
+  test_split: 0.1
+
+# ── 데이터 전처리 ─────────────────────────────────────────
+data:
+  preprocessing:
+    normalize: true
+    method: standardization
+    per_channel: true
+    missing_value: forward_fill
+    outlier:
+      method: isolation_forest
+      contamination: 0.005  # 이상치 0.5% 가정
+
+  augmentation:
+    enabled: true
+    # 정상 데이터 증강만 수행
+    techniques:
+      - name: noise_injection
+        sigma: 0.03
+      - name: time_warping
+        sigma: 0.15
+      - name: magnitude_warping
+        sigma: 0.15
+      - name: channel_dropout
+        prob: 0.1            # 센서 1개 누락 시뮬레이션
+    augmentation_factor: 2.0
+
+  windowing:
+    window_size: 150
+    stride: 25
+    padding: zero
+
+# ── 평가 지표 ─────────────────────────────────────────────
+evaluation:
+  metrics:
+    - reconstruction_loss
+    - anomaly_detection_accuracy
+    - precision
+    - recall
+    - f1_score
+    - roc_auc
+    - pr_auc                 # Precision-Recall AUC (불균형 데이터에 적합)
+
+  roc_analysis:
+    enabled: true
+    target_fpr: 0.05         # 오경보율 5% 기준 민감도 측정
+
+  safety_requirements:
+    min_recall: 0.97         # 끼임 감지율 97% 이상
+    max_false_alarm_rate: 0.03
+    max_detection_latency_ms: 200  # 끼임은 빠른 감지 필수
+
+# ── 배포 ──────────────────────────────────────────────────
+deployment:
+  quantization:
+    enabled: true
+    type: int8
+
+  streaming:
+    enabled: true
+    window_size: 150
+    stride: 25
+    max_latency_ms: 50       # 끼임은 지연 최소화 필수
+
+  edge:
+    model_size_target_mb: 20
+    inference_latency_target_ms: 30
+    preferred_device: gpu
+    fallback_device: cpu
+
+  # 농기계 비상 정지 연동
+  machine_integration:
+    emergency_stop:
+      enabled: true
+      protocol: can_bus
+      signal_type: digital_output
+      response_time_ms: 10   # 신호 → 정지까지 최대 10ms
